@@ -33,11 +33,13 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=on \
     TZ=Asia/Shanghai
 
 # Install system dependencies for headless OpenCV/video decoding
+# ARM64 的 Playwright Node 驱动需要先加载 libatomic.so.1 才能安装 Chromium 依赖。
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
+    libatomic1 \
     libssl3 \
     libffi8 \
     libglib2.0-0 \
