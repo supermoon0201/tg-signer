@@ -317,6 +317,7 @@ tg-signer run linuxdo
 - `webapp_use_main: true` 通过 Telegram 打开 Bot 的主小程序，优先于短名和菜单按钮。
 - `webapp_short_name` 用于 `t.me/<bot>/<short_name>` 形式的链接，例如 `miniapp`。
 - 两项入口配置均省略时，使用 Bot 的菜单按钮。
+- 省略 `api_base_url` 时，接口使用 Telegram 返回的小程序域名。娘口三三的面板与小程序使用同一域名，可省略这一项，让配置随小程序入口更新。
 
 例如娘口三三可使用：
 
@@ -325,7 +326,6 @@ tg-signer run linuxdo
   "action": 10,
   "bot_username": "zzmeb_bot",
   "webapp_use_main": true,
-  "api_base_url": "https://user.090911.xyz",
   "profile_endpoint": "/api/miniapp/bootstrap",
   "already_signed_path": "data.profile.checkedInToday",
   "checkin_endpoint": "/api/user/checkin"

@@ -324,6 +324,7 @@ This action also supports:
 - Set `webapp_use_main: true` to open the bot's main Mini App through Telegram. This takes precedence over the short name and menu button.
 - Set `webapp_short_name` for links such as `t.me/<bot>/miniapp`.
 - When both entry point settings are omitted, the bot's menu button is used.
+- When `api_base_url` is omitted, requests use the Mini App origin returned by Telegram. The zzmeb panel uses that same origin, so omitting the option lets the configuration follow Mini App domain changes.
 
 Example for zzmeb:
 
@@ -332,7 +333,6 @@ Example for zzmeb:
   "action": 10,
   "bot_username": "zzmeb_bot",
   "webapp_use_main": true,
-  "api_base_url": "https://user.090911.xyz",
   "profile_endpoint": "/api/miniapp/bootstrap",
   "already_signed_path": "data.profile.checkedInToday",
   "checkin_endpoint": "/api/user/checkin"

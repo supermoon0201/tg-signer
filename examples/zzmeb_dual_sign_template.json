@@ -29,7 +29,6 @@
           "action": 10,
           "bot_username": "zzmeb_bot",
           "webapp_use_main": true,
-          "api_base_url": "https://user.090911.xyz",
           "auth_endpoint": "/api/auth/telegram",
           "profile_endpoint": "/api/miniapp/bootstrap",
           "checkin_endpoint": "/api/user/checkin",

@@ -4500,6 +4500,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             headers=headers,
         ) as client:
             # 1) 用 initData 换 session(cookie)
+            auth_resp = None
             try:
                 auth_resp = await client.post(
                     action.auth_endpoint,
@@ -4508,8 +4509,10 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 auth_payload = auth_resp.json()
             except Exception as e:
                 auth_payload = None
-                if getattr(auth_resp, "status_code", 0) < 400 and _has_session_cookie(
-                    client
+                if (
+                    auth_resp is not None
+                    and auth_resp.status_code < 400
+                    and _has_session_cookie(client)
                 ):
                     # 某些站点会直接下发 session cookie，但响应体不是标准 JSON。
                     self.log(
@@ -4528,10 +4531,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
 
             if auth_ok:
                 self.log("面板鉴权成功，已获取会话")
-            elif (
-                _has_session_cookie(client)
-                and getattr(auth_resp, "status_code", 0) < 400
-            ):
+            elif _has_session_cookie(client) and auth_resp.status_code < 400:
                 # 兼容只依赖 Set-Cookie 建立会话、但不返回统一 success 字段的站点。
                 self.log(
                     "面板鉴权响应未显式声明成功，但已获取会话 cookie，继续尝试签到"

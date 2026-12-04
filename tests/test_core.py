@@ -3593,6 +3593,23 @@ async def test_session_panel_checkin_fails_on_auth_error(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_session_panel_checkin_fails_on_connection_error(monkeypatch, tmp_path):
+    signer = _make_session_panel_signer(tmp_path, monkeypatch)
+    action = SessionPanelCheckinAction(bot_username="zzmeb_bot")
+    client = _SessionPanelClient({})
+    error = "[Errno -2] Name or service not known"
+    client.post = AsyncMock(side_effect=httpx.ConnectError(error))
+    log = MagicMock()
+    monkeypatch.setattr(signer, "log", log)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: client)
+
+    assert await signer._session_panel_checkin(action) is False
+    log.assert_called_once_with(f"面板鉴权请求失败: {error}", level="ERROR")
+    assert client.post.await_count == 1
+    assert not client.calls
+
+
+@pytest.mark.asyncio
 async def test_session_panel_checkin_accepts_cookie_only_auth(monkeypatch, tmp_path):
     signer = _make_session_panel_signer(tmp_path, monkeypatch)
     action = SessionPanelCheckinAction(bot_username="zzmeb_bot")
