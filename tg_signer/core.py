@@ -5,6 +5,7 @@ import logging
 import os
 import pathlib
 import random
+import re
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -2032,13 +2033,27 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         ]
         return self._extract_ordered_button_sequence(prompt_text, options)
 
-    async def _find_recent_ordered_text_choice_message(
+    @staticmethod
+    def _is_arithmetic_text_choice_message(message: Message) -> bool:
+        """识别带数字回调选项的算术题面。"""
+        if not re.search(
+            r"(?m)^[ \t]*\d+\s*[+\-−×xX*/÷]\s*\d+\s*=\s*[?？][ \t]*$",
+            _get_message_text(message),
+        ):
+            return False
+        buttons = _get_inline_keyboard_buttons(message)
+        return len(buttons) >= 2 and all(
+            button.callback_data and re.fullmatch(r"[+\-−]?\d+", button.text.strip())
+            for button in buttons
+        )
+
+    async def _find_recent_text_choice_message(
         self,
         chat: SignChatV3,
         *,
         limit: int = 20,
     ) -> Optional[Message]:
-        """回看最近消息，恢复机器人未重复发送的未完成顺序验证。"""
+        """回看最近消息，恢复未收到实时更新的文本题面。"""
         route_key = self.get_runtime_route_key(chat)
         cached_messages = self.context.chat_messages.get(route_key, {})
         for message in reversed(list(cached_messages.values())):
@@ -2063,15 +2078,17 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             self.log(f"读取最近消息失败，继续等待新题面: {exc}", level="WARNING")
             return None
 
-        for message in messages:
+        for index, message in enumerate(messages):
             message_date = getattr(message, "date", None)
+            age = None
             if isinstance(message_date, datetime):
                 current_time = (
                     datetime.now(message_date.tzinfo)
                     if message_date.tzinfo
                     else datetime.now()
                 )
-                if (current_time - message_date).total_seconds() > 180:
+                age = (current_time - message_date).total_seconds()
+                if age > 180:
                     continue
             if (
                 chat.message_thread_id is not None
@@ -2079,10 +2096,21 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 != chat.message_thread_id
             ):
                 continue
-            if not self._get_ordered_text_choice_sequence(message):
+            if self._get_ordered_text_choice_sequence(message):
+                self.log("检测到历史消息中的未完成按钮目标序列，继续处理")
+            elif (
+                index == 0
+                and age is not None
+                and age < 120
+                and not getattr(message, "outgoing", False)
+                and cached_messages.get(message.id, message) is not None
+                and self._is_arithmetic_text_choice_message(message)
+            ):
+                # 只恢复最新的有效算术题，避免重新提交已经处理或过期的题目。
+                self.log("检测到历史消息中的算术选择题，继续处理")
+            else:
                 continue
             self.context.chat_messages[route_key][message.id] = message
-            self.log("检测到历史消息中的未完成按钮目标序列，继续处理")
             return message
         return None
 
@@ -5239,7 +5267,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 if ok:
                     return None
         if isinstance(action, ChooseOptionByTextAction):
-            pending_message = await self._find_recent_ordered_text_choice_message(chat)
+            pending_message = await self._find_recent_text_choice_message(chat)
             if pending_message is not None:
                 self.context.waiting_message = pending_message
                 ok = await self._choose_option_by_text(action, pending_message)

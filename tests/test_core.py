@@ -3798,6 +3798,45 @@ async def test_wait_for_recovers_callback_button_from_history(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("age", "should_answer"), [(2, True), (121, False)])
+async def test_wait_for_recovers_fresh_arithmetic_challenge_from_history(
+    monkeypatch, signer_factory, age, should_answer
+):
+    signer = signer_factory()
+    action = ChooseOptionByTextAction()
+    chat = SignChatV3(chat_id=123, actions=[action])
+    message = SimpleNamespace(
+        id=102,
+        date=datetime.now(timezone.utc) - timedelta(seconds=age),
+        chat=SimpleNamespace(id=123),
+        text="🧮 签到验证\n6 + 3 = ?\n请选择正确答案，答对后完成签到。",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton(n, callback_data=n) for n in ("3", "7", "9", "1")]]
+        ),
+    )
+
+    async def fake_get_chat_history(chat_id, limit):
+        yield message
+
+    choose = AsyncMock(return_value=2)
+    callback = AsyncMock(return_value=SimpleNamespace(message="🎉 签到成功"))
+    monkeypatch.setattr(signer.app, "get_chat_history", fake_get_chat_history)
+    monkeypatch.setattr(
+        signer, "get_ai_tools", lambda: SimpleNamespace(choose_option_by_text=choose)
+    )
+    monkeypatch.setattr(signer, "request_callback_answer", callback)
+
+    await signer.wait_for(chat, action, timeout=0)
+
+    if should_answer:
+        choose.assert_awaited_once()
+        callback.assert_awaited_once_with(signer.app, 123, 102, "9")
+    else:
+        choose.assert_not_awaited()
+        callback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_wait_for_recovers_pending_ordered_challenge_from_history(
     monkeypatch,
     signer_factory,
