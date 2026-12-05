@@ -290,7 +290,7 @@ async def test_client_context_manager_reference_counting_and_start_stop(
 
 
 @pytest.mark.asyncio
-async def test_client_context_manager_ignores_connection_error_during_start(
+async def test_client_context_manager_does_not_enter_when_start_fails(
     monkeypatch, tmp_path
 ):
     import tg_signer.core as core
@@ -308,12 +308,13 @@ async def test_client_context_manager_ignores_connection_error_during_start(
     client = get_client(name="acct", workdir=tmp_path)
     key = client.key
 
-    async with client as current:
-        assert current is client
-        assert core._CLIENT_REFS[key] == 1
+    with pytest.raises(ConnectionError, match="temporary network issue"):
+        async with client:
+            pytest.fail("客户端启动失败后不应进入签到流程")
 
     assert start_calls == 1
-    assert key not in core._CLIENT_INSTANCES
+    assert core._CLIENT_REFS[key] == 0
+    assert core._CLIENT_INSTANCES[key] is client
 
 
 @pytest.mark.asyncio
@@ -3010,6 +3011,9 @@ def test_normal_run_continues_after_unexpected_chat_error(signer_factory):
         def add_handler(self, *_args, **_kwargs):
             return None
 
+        def remove_handler(self, *_args, **_kwargs):
+            return None
+
         async def __aenter__(self):
             return self
 
@@ -3022,6 +3026,78 @@ def test_normal_run_continues_after_unexpected_chat_error(signer_factory):
 
     assert signed_chats == [111, 222]
     assert len(persisted) == 1
+
+
+@pytest.mark.asyncio
+async def test_normal_run_restarts_dispatcher_after_get_me_timeout(
+    monkeypatch, signer_factory, telegram_server
+):
+    from tg_signer.core import _CLIENT_REFS
+
+    signer = signer_factory(session_string=telegram_server.session_string)
+    signer.user = User(id=telegram_server.me.id)
+    chat_id = -1000000000005
+    config = SignConfigV3(
+        chats=[SignChatV3(chat_id=chat_id, actions=[SendTextAction(text="/checkin")])],
+        sign_at="0 0 * * *",
+        sign_interval=0,
+    )
+    monkeypatch.setattr(signer, "load_config", lambda _cls: config)
+    monkeypatch.setattr(signer, "load_sign_record", dict)
+    monkeypatch.setattr(signer, "persist_sign_record", MagicMock())
+    get_me = raw.functions.users.GetFullUser
+    user_response = telegram_server.responses[get_me]
+    get_me_calls = 0
+
+    def fail_first_get_me(_request):
+        nonlocal get_me_calls
+        get_me_calls += 1
+        if get_me_calls == 1:
+            return TimeoutError("GetFullUser timed out")
+        return user_response
+
+    telegram_server.responses[get_me] = fail_first_get_me
+    original_sleep = asyncio.sleep
+
+    async def skip_retry_delay(seconds):
+        if seconds == 30:
+            assert not signer.app.is_connected
+            assert _CLIENT_REFS[signer.app.key] == 0
+            seconds = 0
+        await original_sleep(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", skip_retry_delay)
+    received = asyncio.Event()
+    original_on_message = signer.on_message
+
+    async def on_message(client, message):
+        await original_on_message(client, message)
+        received.set()
+
+    async def sign_chat(_chat):
+        update = raw.types.UpdateNewChannelMessage(
+            message=telegram_server.message(text="签到题面"), pts=1, pts_count=1
+        )
+        update = raw.core.TLObject.read(BytesIO(update.write()))
+        channel = raw.core.TLObject.read(BytesIO(telegram_server.channel.write()))
+        signer.app.dispatcher.enqueue(
+            update,
+            users={telegram_server.me.id: telegram_server.me},
+            chats={channel.id: channel},
+        )
+        await asyncio.wait_for(received.wait(), timeout=2)
+        route_key = signer.get_route_key(chat_id, None)
+        assert signer.context.chat_messages[route_key][10].text == "签到题面"
+
+    monkeypatch.setattr(signer, "on_message", on_message)
+    monkeypatch.setattr(signer, "sign_a_chat", sign_chat)
+
+    await signer.normal_run(only_once=True)
+
+    assert get_me_calls == 2
+    assert received.is_set()
+    assert not signer.app.dispatcher.groups
+    assert _CLIENT_REFS[signer.app.key] == 0
 
 
 class _WebAppApiClient:
@@ -3834,6 +3910,107 @@ async def test_wait_for_recovers_fresh_arithmetic_challenge_from_history(
     else:
         choose.assert_not_awaited()
         callback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age", "delayed", "should_answer"),
+    [(2, False, True), (2, True, True), (31, False, False)],
+)
+async def test_wait_for_recovers_fresh_image_challenge_from_history(
+    monkeypatch, signer_factory, age, delayed, should_answer
+):
+    signer = signer_factory()
+    action = ChooseOptionByImageAction()
+    chat = SignChatV3(chat_id=123, actions=[SendTextAction(text="/checkin"), action])
+    message = SimpleNamespace(
+        id=102,
+        date=datetime.now(timezone.utc) - timedelta(seconds=age),
+        chat=SimpleNamespace(id=123),
+        photo=SimpleNamespace(file_id="test-photo"),
+        caption="请在 30 秒内点击图中事物的按钮以完成签到",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton(n, callback_data=n) for n in ("选项一", "选项二")]]
+        ),
+    )
+
+    history_reads = 0
+
+    async def fake_get_chat_history(chat_id, limit):
+        nonlocal history_reads
+        history_reads += 1
+        if not delayed or history_reads > 1:
+            yield message
+
+    choose = AsyncMock(return_value=1)
+    callback = AsyncMock()
+    download = AsyncMock(return_value=BytesIO(b"photo"))
+    monkeypatch.setattr(signer.app, "get_chat_history", fake_get_chat_history)
+    monkeypatch.setattr(signer.app, "download_media", download)
+    monkeypatch.setattr(
+        signer, "get_ai_tools", lambda: SimpleNamespace(choose_option_by_image=choose)
+    )
+    monkeypatch.setattr(signer, "request_callback_answer", callback)
+
+    await signer.wait_for(chat, action, timeout=0)
+
+    if should_answer:
+        download.assert_awaited_once_with("test-photo", in_memory=True)
+        choose.assert_awaited_once()
+        callback.assert_awaited_once_with(signer.app, 123, 102, "选项二")
+    else:
+        download.assert_not_awaited()
+        choose.assert_not_awaited()
+        callback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_recovers_edited_poem_challenge_from_history(
+    monkeypatch, signer_factory
+):
+    signer = signer_factory()
+    action = ChooseOptionByTextAction()
+    chat = SignChatV3(chat_id=123, actions=[action])
+    menu_date = datetime.now(timezone.utc) - timedelta(minutes=3)
+    markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(n, callback_data=n) for n in ("软", "梨", "桃")]]
+    )
+    message = SimpleNamespace(
+        id=103,
+        date=menu_date,
+        edit_date=datetime.now(timezone.utc),
+        chat=SimpleNamespace(id=123),
+        caption="请依次点击下方按钮补全诗句：\n雨后寒轻，风前香░，春在░花。",
+        reply_markup=markup,
+    )
+    updated = SimpleNamespace(
+        id=message.id,
+        chat=message.chat,
+        caption="请依次点击下方按钮补全诗句：\n雨后寒轻，风前香软，春在░花。",
+        reply_markup=markup,
+    )
+
+    async def fake_get_chat_history(chat_id, limit):
+        yield message
+
+    choose = AsyncMock(side_effect=[0, 1])
+    callback = AsyncMock(
+        side_effect=[
+            SimpleNamespace(message="已选：软，请继续"),
+            SimpleNamespace(message="签到成功！获得 3 牛币"),
+        ]
+    )
+    monkeypatch.setattr(signer.app, "get_chat_history", fake_get_chat_history)
+    monkeypatch.setattr(signer.app, "get_messages", AsyncMock(return_value=updated))
+    monkeypatch.setattr(
+        signer, "get_ai_tools", lambda: SimpleNamespace(choose_option_by_text=choose)
+    )
+    monkeypatch.setattr(signer, "request_callback_answer", callback)
+
+    await signer.wait_for(chat, action, timeout=0)
+
+    assert [call.args[-1] for call in callback.await_args_list] == ["软", "梨"]
+    assert signer.context.chat_messages[signer.get_route_key(123, None)][103] is None
 
 
 @pytest.mark.asyncio

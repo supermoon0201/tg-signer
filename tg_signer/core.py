@@ -406,12 +406,21 @@ class Client(SafeGetForumTopics, BaseClient):
             lock = asyncio.Lock()
             _CLIENT_ASYNC_LOCKS[self.key] = lock
         async with lock:
-            _CLIENT_REFS[self.key] += 1
-            if _CLIENT_REFS[self.key] == 1:
+            if not _CLIENT_REFS[self.key] and not self.is_initialized:
                 try:
                     await self.start()
-                except ConnectionError:
-                    pass
+                except (Exception, asyncio.CancelledError):
+                    # get_me 可能在连接已建立、消息分发未初始化时失败。
+                    if self.is_connected:
+                        try:
+                            await self.disconnect()
+                        except Exception:
+                            logger.warning(
+                                "清理启动失败的 Telegram 连接时出错", exc_info=True
+                            )
+                    raise
+            # 只记录成功进入的使用者，让启动失败后的下一次进入重新启动客户端。
+            _CLIENT_REFS[self.key] += 1
             return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -1500,13 +1509,6 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             return True
 
         while True:
-            self.log(f"为以下Chat添加消息回调处理函数：{chat_ids}")
-            self.app.add_handler(
-                MessageHandler(self.on_message, filters.chat(chat_ids))
-            )
-            self.app.add_handler(
-                EditedMessageHandler(self.on_edited_message, filters.chat(chat_ids))
-            )
             try:
                 async with self.app:
                     now = get_now()
@@ -1514,7 +1516,20 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     now_date_str = str(now.date())
                     self.context = self.ensure_ctx()
                     if need_sign(now_date_str):
-                        await sign_once()
+                        self.log(f"为以下Chat添加消息回调处理函数：{chat_ids}")
+                        chat_filter = filters.chat(chat_ids)
+                        handlers = (
+                            MessageHandler(self.on_message, chat_filter),
+                            EditedMessageHandler(self.on_edited_message, chat_filter),
+                        )
+                        for handler in handlers:
+                            self.app.add_handler(handler)
+                        try:
+                            await sign_once()
+                        finally:
+                            self.context.waiting_message = None
+                            for handler in handlers:
+                                self.app.remove_handler(handler)
 
             except (OSError, errors.Unauthorized) as e:
                 logger.exception(e)
@@ -2047,18 +2062,28 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             for button in buttons
         )
 
-    async def _find_recent_text_choice_message(
+    async def _find_recent_choice_message(
         self,
         chat: SignChatV3,
+        action: ChooseOptionByImageAction | ChooseOptionByTextAction,
         *,
         limit: int = 20,
     ) -> Optional[Message]:
-        """回看最近消息，恢复未收到实时更新的文本题面。"""
+        """回看最近消息，恢复未收到实时更新的选择题。"""
         route_key = self.get_runtime_route_key(chat)
         cached_messages = self.context.chat_messages.get(route_key, {})
-        for message in reversed(list(cached_messages.values())):
-            if message and self._get_ordered_text_choice_sequence(message):
-                return message
+        image_choice = isinstance(action, ChooseOptionByImageAction)
+        if image_choice:
+            # 实时收到带按钮的图片时，继续走原有处理路径。
+            if any(
+                message and message.photo and _get_inline_keyboard_buttons(message)
+                for message in cached_messages.values()
+            ):
+                return None
+        else:
+            for message in reversed(list(cached_messages.values())):
+                if message and self._get_ordered_text_choice_sequence(message):
+                    return message
 
         async def load_history() -> list[Message]:
             return [
@@ -2080,6 +2105,8 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
 
         for index, message in enumerate(messages):
             message_date = getattr(message, "date", None)
+            if not image_choice:
+                message_date = getattr(message, "edit_date", None) or message_date
             age = None
             if isinstance(message_date, datetime):
                 current_time = (
@@ -2096,23 +2123,66 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 != chat.message_thread_id
             ):
                 continue
-            if self._get_ordered_text_choice_sequence(message):
-                self.log("检测到历史消息中的未完成按钮目标序列，继续处理")
+            if not image_choice and self._get_ordered_text_choice_sequence(message):
+                question_kind = "未完成按钮目标序列"
             elif (
-                index == 0
-                and age is not None
-                and age < 120
-                and not getattr(message, "outgoing", False)
-                and cached_messages.get(message.id, message) is not None
-                and self._is_arithmetic_text_choice_message(message)
+                index != 0
+                or age is None
+                or getattr(message, "outgoing", False)
+                or cached_messages.get(message.id, message) is None
             ):
-                # 只恢复最新的有效算术题，避免重新提交已经处理或过期的题目。
-                self.log("检测到历史消息中的算术选择题，继续处理")
-            else:
+                # 图片、算术和填空只恢复最新且尚未处理的题面。
                 continue
+            else:
+                question_kind = self._get_recent_choice_kind(message, age, image_choice)
+                if question_kind is None:
+                    continue
             self.context.chat_messages[route_key][message.id] = message
+            self.log(f"检测到历史消息中的{question_kind}，继续处理")
             return message
         return None
+
+    def _get_recent_choice_kind(
+        self, message: Message, age: float, image_choice: bool
+    ) -> Optional[str]:
+        buttons = _get_inline_keyboard_buttons(message)
+        if sum(bool(button.callback_data) for button in buttons) < 2:
+            return None
+        if image_choice:
+            # 图片题可能在 30 秒后过期，按原消息时间判断。
+            return "图片选择题" if age < 30 and message.photo else None
+        if age >= 120:
+            return None
+        if self._is_arithmetic_text_choice_message(message):
+            return "算术选择题"
+        text = _get_message_text(message)
+        if self._count_text_choice_placeholders(text) and any(
+            marker in text for marker in ("补全诗句", "补全全诗句", "诗句填空")
+        ):
+            return "诗句填空题"
+        return None
+
+    async def _try_recent_choice(
+        self,
+        chat: SignChatV3,
+        action: ChooseOptionByImageAction | ChooseOptionByTextAction,
+    ) -> bool:
+        message = await self._find_recent_choice_message(chat, action)
+        if message is None:
+            return False
+
+        self.context.waiting_message = message
+        try:
+            if isinstance(action, ChooseOptionByImageAction):
+                handled = await self._choose_option_by_image(action, message)
+            else:
+                handled = await self._choose_option_by_text(action, message)
+        finally:
+            self.context.waiting_message = None
+        if handled:
+            route_key = self.get_runtime_route_key(chat)
+            self.context.chat_messages[route_key][message.id] = None
+        return handled
 
     def _callback_answer_matches_terminal_state(
         self, action: ClickKeyboardByTextAction, answer
@@ -5266,15 +5336,10 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 self.context.chat_messages[route_key][pending_message.id] = None
                 if ok:
                     return None
-        if isinstance(action, ChooseOptionByTextAction):
-            pending_message = await self._find_recent_text_choice_message(chat)
-            if pending_message is not None:
-                self.context.waiting_message = pending_message
-                ok = await self._choose_option_by_text(action, pending_message)
-                self.context.waiting_message = None
-                if ok:
-                    self.context.chat_messages[route_key][pending_message.id] = None
-                    return None
+        if isinstance(
+            action, (ChooseOptionByImageAction, ChooseOptionByTextAction)
+        ) and await self._try_recent_choice(chat, action):
+            return None
         self.context.waiter.add(route_key)
         start = time.perf_counter()
         last_message = None
@@ -5309,6 +5374,16 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     self.context.chat_messages[route_key][message.id] = None
                     return None
                 self.log(f"忽略消息: {readable_message(message)}")
+        if (
+            last_message is None
+            and isinstance(
+                action, (ChooseOptionByImageAction, ChooseOptionByTextAction)
+            )
+            and await self._try_recent_choice(chat, action)
+        ):
+            # 题面可能在首次回查后才发出，但实时更新仍未到达。
+            self.context.waiter.sub(route_key)
+            return None
         self.log(f"等待超时: \nchat: \n{chat} \naction: {action}", level="WARNING")
         return None
 
