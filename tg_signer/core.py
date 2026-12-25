@@ -4308,6 +4308,20 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             if action.extra_headers:
                 headers.update(action.extra_headers)
 
+            # 新版 Nebula 通过 Telegram 会话换取令牌，其他面板沿用旧协议。
+            if (
+                action.bot_username.lstrip("@").lower() == "nebula_account_bot"
+                and action.info_endpoint == "/api/v1/tg/info"
+                and action.checkin_endpoint == "/api/v1/tg/checkin"
+                and not action.api_base_url
+            ):
+                from .nebula import run_nebula
+
+                async with httpx.AsyncClient(
+                    base_url=base_url, headers=action.extra_headers, timeout=30
+                ) as client:
+                    return await run_nebula(self, action, client, webapp_data, url)
+
             # 8. 使用 httpx 发送请求
             async with httpx.AsyncClient(headers=headers, timeout=30.0) as client:
                 # 先获取用户信息
