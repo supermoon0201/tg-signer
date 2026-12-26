@@ -16,6 +16,7 @@ from tg_signer.nebula import APP, OFFERS, run_nebula
     [
         ("checkin", True),
         ("guarded", True),
+        ("guarded_turnstile", True),
         ("guarded_no_key", False),
         ("guarded_solve_failed", False),
         ("unchanged", False),
@@ -34,7 +35,12 @@ async def test_nebula(tmp_path, case, expected, monkeypatch):
         bot_username="Nebula_Account_bot", auto_renew_threshold_days=10
     )
     now = datetime.now(timezone.utc)
-    guarded_cases = {"guarded", "guarded_no_key", "guarded_solve_failed"}
+    guarded_cases = {
+        "guarded",
+        "guarded_turnstile",
+        "guarded_no_key",
+        "guarded_solve_failed",
+    }
     due = case not in {"checkin", "unchanged", "already"} | guarded_cases
     home = {
         "points": {"balance": 398, "reserved": 350 if case == "insufficient" else 0},
@@ -55,6 +61,10 @@ async def test_nebula(tmp_path, case, expected, monkeypatch):
             nebula_module,
             "_solve_hcaptcha",
             AsyncMock(return_value="captcha-token"),
+        )
+    elif case == "guarded_turnstile":
+        signer._solve_twocaptcha_turnstile = AsyncMock(
+            return_value={"token": "captcha-token"}
         )
     elif case == "guarded_solve_failed":
         monkeypatch.setattr(
@@ -96,7 +106,9 @@ async def test_nebula(tmp_path, case, expected, monkeypatch):
                     "path": "/api/v1/actions/checkin",
                     "wait_ms": 0,
                     "challenge": {
-                        "provider": "hcaptcha",
+                        "provider": (
+                            "turnstile" if case == "guarded_turnstile" else "hcaptcha"
+                        ),
                         "site_key": "site-key",
                         "action": "checkin",
                         "cdata": "cdata",
@@ -104,7 +116,7 @@ async def test_nebula(tmp_path, case, expected, monkeypatch):
                 },
             )
         if path == "/api/v1/actions/checkin":
-            assert case == "guarded"
+            assert case in {"guarded", "guarded_turnstile"}
             assert request.method == "POST"
             assert request.content == b'{"challenge":"captcha-token"}'
             home["checkin"]["checked_in_today"] = True
@@ -139,9 +151,11 @@ async def test_nebula(tmp_path, case, expected, monkeypatch):
         )
     if case in {"guarded_no_key", "guarded_solve_failed"}:
         assert "人机验证" in signer._send_bark_notification.call_args.args[-1]
-    if case == "guarded":
+    if case in {"guarded", "guarded_turnstile"}:
         assert calls.count("/api/v1/actions/checkin") == 1
         assert "签到成功" in signer._send_bark_notification.call_args.args[-1]
+    if case == "guarded_turnstile":
+        signer._solve_twocaptcha_turnstile.assert_awaited_once()
     if case == "already":
         assert calls == [f"{APP}/session"]
     if case in {"renew", "no_extension"}:

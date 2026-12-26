@@ -88,16 +88,31 @@ async def _guarded_checkin(client, signer, website_url: str):
     response.raise_for_status()
     flow = response.json()
     challenge = flow.get("challenge") or {}
-    if challenge.get("provider") != "hcaptcha" or not challenge.get("site_key"):
+    provider = challenge.get("provider")
+    if provider not in {"hcaptcha", "turnstile"} or not challenge.get("site_key"):
         signer.log(
-            f"未支持的 Nebula 人机验证类型: {challenge.get('provider')}",
+            f"未支持的 Nebula 人机验证类型: {provider}",
             level="WARNING",
         )
         return None, manual_message
 
-    signer.log("检测到 Nebula hCaptcha，正在调用 2captcha。")
     try:
-        token = await _solve_hcaptcha(api_key, website_url, challenge)
+        if provider == "hcaptcha":
+            signer.log("检测到 Nebula hCaptcha，正在调用 2captcha。")
+            token = await _solve_hcaptcha(api_key, website_url, challenge)
+        else:
+            signer.log("检测到 Nebula Turnstile，正在调用 2captcha。")
+            solution = await signer._solve_twocaptcha_turnstile(
+                api_key,
+                website_url,
+                challenge["site_key"],
+                challenge.get("action"),
+                challenge.get("cdata"),
+                None,
+                90,
+                5,
+            )
+            token = solution["token"]
         wait_ms = flow.get("wait_ms") or 0
         if wait_ms > 0:
             await asyncio.sleep(wait_ms / 1000)
